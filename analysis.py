@@ -1,8 +1,11 @@
 import os
-from typing import Dict, Any, Tuple
+import hashlib
+from typing import Any, Dict, List, Set, Tuple
 from collections import defaultdict
 import utils  # Функции архитектора
 import navigation  # Функции инженера навигации
+
+MAX_RECURSION_DEPTH = 100
 
 
 def count_files(path: str) -> Tuple[bool, int]:
@@ -248,3 +251,202 @@ def show_windows_directory_stats(path: str) -> bool:
     print(f"  Только для чтения: {attribute_stats['readonly']}")
 
     return True
+
+
+def calculate_file_checksum(file_path: str, block_size: int = 1024 * 1024) -> str:
+    """
+    Вычисляет SHA-256 хеш содержимого файла.
+    Файл читается блоками.
+
+    Args:
+        file_path: Путь к файлу
+        block_size: Размер одного читаемого блока в байтах.
+        По умолчанию используется 1 MB.
+    Returns:
+            SHA-256 хеш в виде шестнадцатеричной строки.
+    Raises:
+            OSError: Если файл невозможно открыть или прочитать.
+    """
+    hasher = hashlib.sha256()
+    with open(file_path, "rb") as file:
+        while True:
+            block = file.read(block_size)
+            if not block:
+                break
+            hasher.update(block)
+
+    return hasher.hexdigest()
+
+
+def find_duplicate_files_recursive(path: str) -> Dict[str, List[str]]:
+    """
+    Рекурсивно находит файлы с одинаковым содержимым.
+    Файлы группируются по SHA-256 хешу. Символические ссылки и junction points пропускаются.
+
+    Args:
+        path: Путь к начальному каталогу
+    Returns:
+        Словарь с хешами и путями к файлам-дубликатам.
+    """
+    visited = set()
+    files_by_checksum = defaultdict(list)
+
+    def walk(current_path: str, depth: int) -> None:
+
+        if depth > MAX_RECURSION_DEPTH:
+            return
+
+        directory_key = os.path.normcase(os.path.realpath(current_path))
+
+        if directory_key in visited:
+            return
+        visited.add(directory_key)
+
+        success, items = navigation.list_directory(current_path)
+        if not success:
+            return
+        for item in items:
+            if item["link"]:
+                continue
+
+            if item["type"] == "file":
+                try:
+                    checksum = calculate_file_checksum(item["path"])
+                    files_by_checksum[checksum].append(item["path"])
+                except OSError:
+                    continue
+
+            elif item["type"] == "dir":
+                walk(item["path"], depth + 1)
+
+    walk(path, 0)
+    return {checksum: paths for checksum, paths in files_by_checksum.items() if len(paths) > 1}
+
+
+def extract_file_includes(file_path: str) -> List[str]:
+    """
+    Извлекает имена файлов из #include.
+    Возвращает пустой список, если файл невозможно прочитать.
+    """
+    includes = []
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as file:
+
+            for line in file:
+                line = line.strip()
+
+                if not line.startswith("#include"):
+                    continue
+
+                if '"' in line:
+                    # (#include "engine.h")
+                    include_name = line.split('"')[1]
+                    includes.append(include_name)
+
+                elif "<" in line and ">" in line:
+                    # (#include <iostream>)
+                    include_name = line.split("<")[1].split(">")[0]
+                    includes.append(include_name)
+    except OSError:
+        return []
+
+    return includes
+
+
+def analyze_file_dependencies_recursive(root_path: str, target_extensions: List[str] = None) -> Dict[str, Any]:
+    """
+    Рекурсивно строит граф локальных зависимостей C/C++-файлов.
+    Функция обходит вложенные каталоги, находит файлы с указанными
+    расширениями и анализирует #include. Для найденных
+    внутри проекта зависимостей сохраняются полные пути.
+
+    Args:
+        root_path: Путь к начальному каталогу проекта
+        target_extensions: Список анализируемых расширений (по умолчанию используются .c, .cpp, .h и .hpp.)
+    Returns:
+        Словарь с ключом "dependencies". Каждому исходному файлу соответствует список полных путей
+        к его локальным зависимостям.
+    """
+
+    if target_extensions is None:
+        target_extensions = [".c", ".cpp", ".h", ".hpp"]
+    dependency_tree = {}
+    extensions = set()
+
+    for extension in target_extensions:
+        extension = extension.lower()
+        if not extension.startswith("."):
+            extension = "." + extension
+        extensions.add(extension)
+
+    source_files = []
+    visited = set()
+
+    def walk(current_path: str, depth: int) -> None:
+        if depth > MAX_RECURSION_DEPTH:
+            return
+
+        directory_key = os.path.normcase(os.path.realpath(current_path))
+
+        if directory_key in visited:
+            return
+        visited.add(directory_key)
+
+        success, items = navigation.list_directory(current_path)
+        if not success:
+            return
+
+        for item in items:
+            if item["link"]:
+                continue
+
+            if item["type"] == "file":
+                ext = os.path.splitext(item["name"])[1].lower()
+                if ext in extensions:
+                    source_files.append(item["path"])
+
+            elif item["type"] == "dir":
+                walk(item["path"], depth + 1)
+
+    walk(root_path, 0)
+
+    file_index = defaultdict(list)
+    for file_path in source_files:
+        file_name = os.path.basename(file_path).lower()
+        file_index[file_name].append(file_path)
+
+    for source_file in source_files:
+        dependency_tree[source_file] = []
+        include_names = extract_file_includes(source_file)
+
+        for include_name in include_names:
+            file_name = os.path.basename(include_name).lower()
+            matching_paths = file_index.get(file_name, [])
+            if len(matching_paths) == 1:
+                dependency_path = matching_paths[0]
+
+                if dependency_path not in dependency_tree[source_file]:
+                    dependency_tree[source_file].append(dependency_path)
+
+    return {"dependencies": dependency_tree}
+
+
+def show_dependency_tree(result: Dict[str, Any]) -> None:
+    """Выводит найденные зависимости файлов."""
+    dependency_tree = result["dependencies"]
+
+    if not dependency_tree:
+        print("Зависимости не найдены.")
+        return
+
+    for source_path, dependencies in dependency_tree.items():
+        source_name = os.path.basename(source_path)
+        print(f"\n{source_name}")
+
+        if not dependencies:
+            print("    └── нет локальных зависимостей")
+            continue
+
+        for dependency_path in dependencies:
+            dependency_name = os.path.basename(dependency_path)
+            print(f"    └── {dependency_name}")
