@@ -145,24 +145,55 @@ def _read_attributes(info: Optional[os.stat_result]) -> Dict[str, bool]:
     return flags
 
 
-def _build_item(directory: str, name: str) -> Dict[str, Any]:
-    """
-    Собирает словарь с информацией об одном элементе каталога.
+# def _build_item(directory: str, name: str) -> Dict[str, Any]:
+#     """
+#     Собирает словарь с информацией об одном элементе каталога.
+#
+#     Args:
+#         directory: каталог, в котором лежит элемент.
+#         name: имя элемента.
+#
+#     Returns:
+#         Словарь в формате, описанном в list_directory().
+#     """
+#     full_path = normalize_path(os.path.join(directory, name))
+#     try:
+#         info: Optional[os.stat_result] = os.lstat(full_path)
+#     except OSError:
+#         info = None
+#
+#     is_dir = os.path.isdir(full_path)
+#     modified = ""
+#     size = 0
+#     if info is not None:
+#         try:
+#             modified = datetime.fromtimestamp(info.st_mtime).strftime(
+#                 "%Y-%m-%d")
+#         except (OSError, OverflowError, ValueError):
+#             modified = ""
+#         if not is_dir:
+#             size = info.st_size
+#
+#     item: Dict[str, Any] = {
+#         "name": name,
+#         "type": "dir" if is_dir else "file",
+#         "size": size,
+#         "modified": modified,
+#         "hidden": utils.is_hidden_windows_file(full_path),
+#         "path": full_path,
+#     }
+#     item.update(_read_attributes(info))
+#     return item
 
-    Args:
-        directory: каталог, в котором лежит элемент.
-        name: имя элемента.
 
-    Returns:
-        Словарь в формате, описанном в list_directory().
-    """
-    full_path = normalize_path(os.path.join(directory, name))
+def _build_item(directory: str, entry: os.DirEntry[str]) -> Dict[str, Any]:
+    full_path = normalize_path(entry.path)  # было: os.path.join(directory, name)
     try:
-        info: Optional[os.stat_result] = os.lstat(full_path)
+        info: Optional[os.stat_result] = entry.stat(follow_symlinks=False)  # было: os.lstat(full_path)
     except OSError:
         info = None
 
-    is_dir = os.path.isdir(full_path)
+    is_dir = entry.is_dir()  # было: os.path.isdir(full_path)
     modified = ""
     size = 0
     if info is not None:
@@ -175,7 +206,7 @@ def _build_item(directory: str, name: str) -> Dict[str, Any]:
             size = info.st_size
 
     item: Dict[str, Any] = {
-        "name": name,
+        "name": entry.name,  # было: name
         "type": "dir" if is_dir else "file",
         "size": size,
         "modified": modified,
@@ -186,30 +217,51 @@ def _build_item(directory: str, name: str) -> Dict[str, Any]:
     return item
 
 
+# def list_directory(path: str) -> Tuple[bool, List[Dict[str, Any]]]:
+#     """
+#     Возвращает содержимое каталога Windows.
+#
+#     Args:
+#         path: путь к каталогу. Длинные пути поддерживаются.
+#
+#     Returns:
+#         (True, список_элементов) при успехе, (False, []) если путь
+#         некорректен, не является каталогом или нет доступа.
+#     """
+#     target = normalize_path(path)
+#     valid, message = utils.validate_windows_path(target)
+#     if not valid or not os.path.isdir(target):
+#         return False, []
+#
+#     names = utils.safe_windows_listdir(target)
+#     if not names:
+#         return False, []
+#
+#     items = [_build_item(target, name) for name in names]
+#     items.sort(key=lambda item: (item["type"] != "dir",
+#                                  item["name"].casefold()))
+#     return True, items
+
+
 def list_directory(path: str) -> Tuple[bool, List[Dict[str, Any]]]:
-    """
-    Возвращает содержимое каталога Windows.
-
-    Args:
-        path: путь к каталогу. Длинные пути поддерживаются.
-
-    Returns:
-        (True, список_элементов) при успехе, (False, []) если путь
-        некорректен, не является каталогом или нет доступа.
-    """
     target = normalize_path(path)
     valid, message = utils.validate_windows_path(target)
     if not valid or not os.path.isdir(target):
         return False, []
 
-    names = utils.safe_windows_listdir(target)
-    if not names:
+    try:  # вместо names = utils.safe_windows_listdir(target)
+        with os.scandir(target) as it:
+            items = [_build_item(target, entry) for entry in it]
+    except OSError:
         return False, []
 
-    items = [_build_item(target, name) for name in names]
+    if not items:
+        return False, []
+
     items.sort(key=lambda item: (item["type"] != "dir",
                                  item["name"].casefold()))
     return True, items
+
 
 
 def _is_root(path: str) -> bool:
