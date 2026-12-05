@@ -1,9 +1,11 @@
 import ctypes
+import fnmatch
 import os
 import stat
 import string
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from functools import lru_cache
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple, Generator
 
 import utils
 
@@ -11,6 +13,16 @@ import utils
 _LONG_PATH_THRESHOLD = 248
 _REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT",
                                    0xA0000003)
+_MAX_TREE_DEPTH = 900
+
+
+def _is_link_or_junction(path: str) -> bool:
+    """Проверяет, является ли путь символической ссылкой или junction-точкой."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return _read_attributes(info)["link"]
 
 
 def get_current_drive(path: str = "") -> str:
@@ -256,6 +268,11 @@ def move_up(current_path: str) -> str:
     valid, _ = utils.validate_windows_path(parent)
     if not valid:
         return current
+
+    try:
+        os.listdir(parent)
+    except OSError:
+        return current
     return parent
 
 
@@ -289,6 +306,11 @@ def move_down(current_path: str, target_dir: str) -> Tuple[bool, str]:
 
     valid, _ = utils.validate_windows_path(new_path)
     if not valid or not os.path.isdir(new_path):
+        return False, current_path
+    try:
+        with os.scandir(new_path):
+            pass
+    except OSError:
         return False, current_path
     return True, new_path
 
@@ -324,3 +346,148 @@ def get_windows_special_folders() -> Dict[str, str]:
 
     return {name: path for name, path in candidates.items()
             if path and os.path.isdir(path)}
+
+
+@lru_cache(maxsize=None)
+def _system_directories() -> FrozenSet[str]:
+    folders = get_windows_special_folders()
+    names = ("Windows", "Program Files", "Program Files (x86)",
+             "ProgramData")
+    return frozenset(os.path.normcase(normalize_path(folders[name]))
+                     for name in names if name in folders)
+
+
+def build_windows_tree_recursive(path: utils.PathString, depth: int = 0, max_depth: int = 5) -> Dict[str, Any]:
+    """
+    Рекурсивное построение дерева каталогов Windows с визуализацией
+    """
+    # TODO: Рекурсивно строить дерево в формате:
+    # {
+    #   "name": "Folder",
+    #   "type": "directory",
+    #   "children": [
+    #       {"name": "file.txt", "type": "file"},
+    #       {"name": "Subfolder", "type": "directory", "children": [...]}
+    #   ]
+    # }
+    # Учитывать max_depth для ограничения рекурсии
+    # Пропускать системные каталоги Windows для безопасности
+    path = normalize_path(os.fspath(path))
+    max_depth = min(max_depth, _MAX_TREE_DEPTH) if max_depth > 0 else _MAX_TREE_DEPTH
+    if depth == 0:
+        valid, _ = utils.validate_windows_path(path)
+        if not valid or not os.path.isdir(path) or _is_link_or_junction(path):
+            return {}
+
+    name = os.path.basename(path) or path
+    node: Dict[str, Any] = {"name": name, "type": "directory",
+                            "children": []}
+
+    if depth >= max_depth:
+        return node
+
+    ok, items = list_directory(path)
+    if not ok:
+        return node
+
+    system_dirs = _system_directories()
+    for item in items:
+        if item["type"] == "dir" and (
+                item["system"]
+                or os.path.normcase(item["path"]) in system_dirs):
+            continue
+
+        if item["type"] != "dir":
+            node["children"].append({"name": item["name"],
+                                     "type": "file"})
+        elif item["link"]:
+            node["children"].append({"name": item["name"],
+                                     "type": "directory",
+                                     "children": [], "link": True})
+        else:
+            node["children"].append(
+                build_windows_tree_recursive(item["path"], depth + 1,
+                                             max_depth))
+    return node
+
+
+def _walk_directories(path: str, history: List[str], depth: int = 0
+                      ) -> Generator[str, None, None]:
+    ok, items = list_directory(path)
+    if not ok:
+        return
+
+    history.append(path)
+    yield path
+
+    if depth >= _MAX_TREE_DEPTH:
+        return
+
+    for item in items:
+        if item["type"] == "dir" and not item["link"]:
+            yield from _walk_directories(item["path"], history, depth + 1)
+
+
+def recursive_path_explorer(start_path: utils.PathString,
+                            history: Optional[List[str]] = None
+                            ) -> Generator[Tuple[str, List[str]],
+                                           Optional[str], None]:
+    if history is None:
+        history = []
+
+    walker = _walk_directories(normalize_path(os.fspath(start_path)),
+                               history)
+    cursor = len(history) - 1
+    command: Optional[str] = None
+
+    while True:
+        if command == "back":
+            cursor = max(cursor - 1, 0)
+        elif command is None or command == "forward":
+            if cursor + 1 >= len(history):
+                try:
+                    next(walker)
+                except StopIteration:
+                    return
+            cursor += 1
+        command = yield history[cursor], list(history)
+
+
+def _entry_type(item: Dict[str, Any]) -> str:
+    if item["system"]:
+        return "SYSTEM"
+    if item["hidden"]:
+        return "HIDDEN"
+    return "DIR" if item["type"] == "dir" else "FILE"
+
+
+def analyze_windows_structure_recursive(path: str, pattern: str = "*", level: int = 0) -> List[Tuple[int, str, str]]:
+    """
+    Рекурсивный анализ структуры каталогов с поиском по шаблонам
+    """
+    # TODO: Рекурсивно анализировать структуру и возвращать:
+    # [(уровень, тип, путь), ...]
+    # 1. Определять тип элемента (файл, папка, системный, скрытый)
+    # 2. Использовать pattern для фильтрации (например, "*.exe")
+    # 3. Учитывать уровень вложенности для форматирования вывода
+    # 4. Рекурсивно обрабатывать подкаталоги с увеличением level
+    # Пример вывода: [(0, 'DIR', 'C:\Windows'), (1, 'FILE', 'C:\Windows\notepad.exe')]
+    if level >= _MAX_TREE_DEPTH:
+        return []
+
+    path = normalize_path(os.fspath(path))
+    ok, items = list_directory(path)
+    if not ok:
+        return []
+
+    result: List[Tuple[int, str, str]] = []
+    if level == 0:
+        result.append((0, "DIR", path))
+
+    for item in items:
+        if fnmatch.fnmatch(item["name"], pattern):
+            result.append((level + 1, _entry_type(item), item["path"]))
+        if item["type"] == "dir" and not item["link"]:
+            result += analyze_windows_structure_recursive(
+                item["path"], pattern, level + 1)
+    return result
